@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -253,9 +254,66 @@ func TestManyRecursion(t *testing.T) {
 	path = path[1:]
 	assert(t, GetMany(json, path)[0].String() == "b")
 }
+
+func TestManyMatchesGet(t *testing.T) {
+	tests := []struct {
+		json  string
+		paths []string
+	}{
+		{
+			`{"a":{"b":1,"c":[{"d":"x"},{"d":"y"}]},` +
+				`"arr":[10,{"k":"v"},[20]],"n":null,"a.b":{"c":2}}`,
+			[]string{"a.b", "a.c.1.d", "arr.0", "arr.1.k", "arr.2.0",
+				"n", "missing", "a", "a.c", `a\.b.c`},
+		},
+		{
+			`[{"a":1},{"a":2},3,[4,5]]`,
+			[]string{"0.a", "1.a", "2", "1", "3.1", "4", ""},
+		},
+		{
+			`{"a":{"b":1},"a":{"b":2},"a":{"x":3}}`,
+			[]string{"a", "a.b", "a.x"},
+		},
+		{
+			`{"a":{"b":1},"a":null,"a":{"b":2}}`,
+			[]string{"a", "a.b"},
+		},
+		{
+			`{"":{"a":"empty"},"x":{"":1}}`,
+			[]string{".a", "x."},
+		},
+		{
+			`{"a":{"b":[1,2,3]},"x":[{"y":1},{"y":2}]}`,
+			[]string{"a.b.#", "a.b.@reverse", `x.#(y=1).y`,
+				`{a:a.b,"first":x.0.y}`},
+		},
+	}
+	for _, tt := range tests {
+		expected := make([]Result, len(tt.paths))
+		for i, path := range tt.paths {
+			expected[i] = Get(tt.json, path)
+		}
+		actual := GetMany(tt.json, tt.paths...)
+		if !reflect.DeepEqual(actual, expected) {
+			t.Fatalf("GetMany(%q, %q)\nexpected: %#v\ngot:      %#v",
+				tt.json, tt.paths, expected, actual)
+		}
+		expectedBytes := make([]Result, len(tt.paths))
+		for i, path := range tt.paths {
+			expectedBytes[i] = GetBytes([]byte(tt.json), path)
+		}
+		actualBytes := GetManyBytes([]byte(tt.json), tt.paths...)
+		if !reflect.DeepEqual(actualBytes, expectedBytes) {
+			t.Fatalf("GetManyBytes(%q, %q)\nexpected: %#v\ngot:      %#v",
+				tt.json, tt.paths, expectedBytes, actualBytes)
+		}
+	}
+}
+
 func TestByteSafety(t *testing.T) {
 	jsonb := []byte(`{"name":"Janet","age":38}`)
 	mtok := GetBytes(jsonb, "name")
+	many := GetManyBytes(jsonb, "name", "age")
 	if mtok.String() != "Janet" {
 		t.Fatalf("expected %v, got %v", "Jason", mtok.String())
 	}
@@ -268,6 +326,10 @@ func TestByteSafety(t *testing.T) {
 	jsonb[13] = 'y'
 	if mtok.String() != "Janet" {
 		t.Fatalf("expected %v, got %v", "Jason", mtok.String())
+	}
+	if many[0].String() != "Janet" || many[1].Raw != "38" {
+		t.Fatalf("expected Janet and 38, got %v and %v",
+			many[0].String(), many[1].Raw)
 	}
 }
 

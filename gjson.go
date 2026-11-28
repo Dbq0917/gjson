@@ -2501,11 +2501,7 @@ func parseAny(json string, i int, hit bool) (int, Result, bool) {
 // The return value is a Result array where the number of items
 // will be equal to the number of input paths.
 func GetMany(json string, path ...string) []Result {
-	res := make([]Result, len(path))
-	for i, path := range path {
-		res[i] = Get(json, path)
-	}
-	return res
+	return getMany(json, path)
 }
 
 // GetManyBytes searches json for the multiple paths.
@@ -2513,8 +2509,305 @@ func GetMany(json string, path ...string) []Result {
 // will be equal to the number of input paths.
 func GetManyBytes(json []byte, path ...string) []Result {
 	res := make([]Result, len(path))
+	if json == nil {
+		return res
+	}
+	results := getMany(*(*string)(unsafe.Pointer(&json)), path)
+	for i := range results {
+		res[i] = copyResultBytes(results[i])
+	}
+	return res
+}
+
+type getManyNode struct {
+	children      map[string]*getManyNode
+	indexChildren map[uint64]*getManyNode
+	results       []int
+}
+
+type getManyState struct {
+	results   []Result
+	found     []bool
+	remaining int
+}
+
+func (s *getManyState) set(node *getManyNode, res Result) {
+	for _, i := range node.results {
+		if !s.found[i] {
+			s.results[i] = res
+			s.found[i] = true
+			s.remaining--
+		}
+	}
+}
+
+func getManyPath(path string) ([]string, bool) {
+	if strings.HasPrefix(path, "..") {
+		return nil, false
+	}
+	for i := 0; i < len(path); i++ {
+		switch path[i] {
+		case '*', '?', '@', '#', '|', '[', ']', '{', '}', '(', ')', '!':
+			return nil, false
+		}
+	}
+	var parts []string
+	for {
+		rp := parseObjectPath(path)
+		if rp.piped || rp.wild {
+			return nil, false
+		}
+		if n, ok := parseUint(rp.part); ok &&
+			strconv.FormatUint(n, 10) != rp.part {
+			return nil, false
+		}
+		parts = append(parts, rp.part)
+		if !rp.more {
+			return parts, true
+		}
+		path = rp.path
+	}
+}
+
+func getManyAddPath(root *getManyNode, parts []string, index int) {
+	node := root
+	for _, part := range parts {
+		if node.children == nil {
+			node.children = make(map[string]*getManyNode)
+		}
+		child := node.children[part]
+		if child == nil {
+			child = &getManyNode{}
+			node.children[part] = child
+		}
+		node = child
+	}
+	node.results = append(node.results, index)
+}
+
+func getManyIndexChildren(node *getManyNode) {
+	for part, child := range node.children {
+		if index, ok := parseUint(part); ok &&
+			strconv.FormatUint(index, 10) == part {
+			if node.indexChildren == nil {
+				node.indexChildren = make(map[uint64]*getManyNode)
+			}
+			node.indexChildren[index] = child
+		}
+		getManyIndexChildren(child)
+	}
+}
+
+func getManyScanValue(json string, i int, node *getManyNode,
+	state *getManyState,
+) int {
+	if i >= len(json) {
+		return i
+	}
+	start := i
+	switch json[i] {
+	case '{':
+		var end int
+		if node != nil && len(node.children) > 0 {
+			end = getManyScanObject(json, i+1, node, state, false)
+		} else {
+			end, _ = parseSquash(json, i)
+		}
+		if node != nil {
+			state.set(node, Result{
+				Type:  JSON,
+				Raw:   json[start:end],
+				Index: start,
+			})
+		}
+		return end
+	case '[':
+		var end int
+		if node != nil && len(node.children) > 0 {
+			end = getManyScanArray(json, i+1, node, state, false)
+		} else {
+			end, _ = parseSquash(json, i)
+		}
+		if node != nil {
+			state.set(node, Result{
+				Type:  JSON,
+				Raw:   json[start:end],
+				Index: start,
+			})
+		}
+		return end
+	case '"':
+		end, val, vesc, ok := parseString(json, i+1)
+		if !ok {
+			return end
+		}
+		if node != nil {
+			var res Result
+			res.Type = String
+			res.Raw = val
+			if vesc {
+				res.Str = unescape(val[1 : len(val)-1])
+			} else {
+				res.Str = val[1 : len(val)-1]
+			}
+			res.Index = start
+			state.set(node, res)
+		}
+		return end
+	case 'n':
+		if i+1 < len(json) && json[i+1] != 'u' {
+			break
+		}
+		fallthrough
+	case 't', 'f':
+		end, val := parseLiteral(json, i)
+		if node != nil {
+			var res Result
+			res.Raw = val
+			switch json[i] {
+			case 't':
+				res.Type = True
+			case 'f':
+				res.Type = False
+			}
+			res.Index = start
+			state.set(node, res)
+		}
+		return end
+	case '+', '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
+		'i', 'I', 'N':
+		end, val := parseNumber(json, i)
+		if node != nil {
+			res := Result{
+				Type:  Number,
+				Raw:   val,
+				Index: start,
+			}
+			res.Num, _ = strconv.ParseFloat(val, 64)
+			state.set(node, res)
+		}
+		return end
+	}
+	return i + 1
+}
+
+func getManyScanObject(json string, i int, node *getManyNode,
+	state *getManyState, top bool,
+) int {
+	for i < len(json) {
+		for ; i < len(json); i++ {
+			if json[i] == '"' {
+				break
+			}
+			if json[i] == '}' {
+				return i + 1
+			}
+		}
+		if i >= len(json) {
+			return i
+		}
+		end, val, vesc, ok := parseString(json, i+1)
+		if !ok {
+			return end
+		}
+		key := val[1 : len(val)-1]
+		if vesc {
+			key = unescape(key)
+		}
+		i = end
+		for ; i < len(json); i++ {
+			switch json[i] {
+			case ' ', '\t', '\r', '\n', ',', ':':
+				continue
+			}
+			break
+		}
+		if i >= len(json) {
+			return i
+		}
+		if json[i] == '}' {
+			return i + 1
+		}
+		var child *getManyNode
+		if node.children != nil {
+			child = node.children[key]
+		}
+		i = getManyScanValue(json, i, child, state)
+		if top && state.remaining == 0 {
+			return i
+		}
+	}
+	return i
+}
+
+func getManyScanArray(json string, i int, node *getManyNode,
+	state *getManyState, top bool,
+) int {
+	var index uint64
+	for i < len(json) {
+		for ; i < len(json); i++ {
+			switch json[i] {
+			case ' ', '\t', '\r', '\n', ',':
+				continue
+			}
+			break
+		}
+		if i >= len(json) || json[i] == ']' {
+			return i + 1
+		}
+		var child *getManyNode
+		if node.indexChildren != nil {
+			child = node.indexChildren[index]
+		}
+		i = getManyScanValue(json, i, child, state)
+		index++
+		if top && state.remaining == 0 {
+			return i
+		}
+	}
+	return i
+}
+
+func getMany(json string, path []string) []Result {
+	res := make([]Result, len(path))
+	if len(path) < 2 {
+		if len(path) == 1 {
+			res[0] = Get(json, path[0])
+		}
+		return res
+	}
+	root := &getManyNode{}
+	state := getManyState{
+		results: res,
+		found:   make([]bool, len(path)),
+	}
+	fallback := make([]bool, len(path))
 	for i, path := range path {
-		res[i] = GetBytes(json, path)
+		parts, ok := getManyPath(path)
+		if !ok {
+			fallback[i] = true
+			continue
+		}
+		getManyAddPath(root, parts, i)
+		state.remaining++
+	}
+	if state.remaining > 0 {
+		getManyIndexChildren(root)
+		for i := 0; i < len(json); i++ {
+			if json[i] == '{' {
+				getManyScanObject(json, i+1, root, &state, true)
+				break
+			}
+			if json[i] == '[' {
+				getManyScanArray(json, i+1, root, &state, true)
+				break
+			}
+		}
+	}
+	for i, ok := range fallback {
+		if ok {
+			res[i] = Get(json, path[i])
+		}
 	}
 	return res
 }
@@ -3405,43 +3698,36 @@ type sliceHeader struct {
 func getBytes(json []byte, path string) Result {
 	var result Result
 	if json != nil {
-		// unsafe cast to string
 		result = Get(*(*string)(unsafe.Pointer(&json)), path)
-		// safely get the string headers
-		rawhi := *(*stringHeader)(unsafe.Pointer(&result.Raw))
-		strhi := *(*stringHeader)(unsafe.Pointer(&result.Str))
-		// create byte slice headers
-		rawh := sliceHeader{data: rawhi.data, len: rawhi.len, cap: rawhi.len}
-		strh := sliceHeader{data: strhi.data, len: strhi.len, cap: rawhi.len}
-		if strh.data == nil {
-			// str is nil
-			if rawh.data == nil {
-				// raw is nil
-				result.Raw = ""
-			} else {
-				// raw has data, safely copy the slice header to a string
-				result.Raw = string(*(*[]byte)(unsafe.Pointer(&rawh)))
-			}
-			result.Str = ""
-		} else if rawh.data == nil {
-			// raw is nil
+		result = copyResultBytes(result)
+	}
+	return result
+}
+
+func copyResultBytes(result Result) Result {
+	rawhi := *(*stringHeader)(unsafe.Pointer(&result.Raw))
+	strhi := *(*stringHeader)(unsafe.Pointer(&result.Str))
+	rawh := sliceHeader{data: rawhi.data, len: rawhi.len, cap: rawhi.len}
+	strh := sliceHeader{data: strhi.data, len: strhi.len, cap: rawhi.len}
+	if strh.data == nil {
+		if rawh.data == nil {
 			result.Raw = ""
-			// str has data, safely copy the slice header to a string
-			result.Str = string(*(*[]byte)(unsafe.Pointer(&strh)))
-		} else if uintptr(strh.data) >= uintptr(rawh.data) &&
-			uintptr(strh.data)+uintptr(strh.len) <=
-				uintptr(rawh.data)+uintptr(rawh.len) {
-			// Str is a substring of Raw.
-			start := uintptr(strh.data) - uintptr(rawh.data)
-			// safely copy the raw slice header
-			result.Raw = string(*(*[]byte)(unsafe.Pointer(&rawh)))
-			// substring the raw
-			result.Str = result.Raw[start : start+uintptr(strh.len)]
 		} else {
-			// safely copy both the raw and str slice headers to strings
 			result.Raw = string(*(*[]byte)(unsafe.Pointer(&rawh)))
-			result.Str = string(*(*[]byte)(unsafe.Pointer(&strh)))
 		}
+		result.Str = ""
+	} else if rawh.data == nil {
+		result.Raw = ""
+		result.Str = string(*(*[]byte)(unsafe.Pointer(&strh)))
+	} else if uintptr(strh.data) >= uintptr(rawh.data) &&
+		uintptr(strh.data)+uintptr(strh.len) <=
+			uintptr(rawh.data)+uintptr(rawh.len) {
+		start := uintptr(strh.data) - uintptr(rawh.data)
+		result.Raw = string(*(*[]byte)(unsafe.Pointer(&rawh)))
+		result.Str = result.Raw[start : start+uintptr(strh.len)]
+	} else {
+		result.Raw = string(*(*[]byte)(unsafe.Pointer(&rawh)))
+		result.Str = string(*(*[]byte)(unsafe.Pointer(&strh)))
 	}
 	return result
 }
